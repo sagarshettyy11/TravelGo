@@ -1,43 +1,31 @@
 """
-TravelGo — Flask + AWS DynamoDB + SNS
-=======================================
-Original cloud backend restored with improvements:
-  - DynamoDB for users & bookings (ap-south-1)
-  - SNS email/SMS notification on booking confirmation
-  - Password hashing (werkzeug) — auto-upgrades legacy plain-text passwords
-  - All new beautiful templates & travel data
+TravelGo — Flask + SQLite
+=========================
+A complete travel booking platform built with Flask + SQLite.
+No AWS. No DynamoDB. No cloud account needed.
+Everything runs locally — just Python.
 
 Setup:
-    pip install flask boto3 werkzeug
-
-AWS Resources Required:
-    DynamoDB Table  : Travel_user   (PK: email)
-    DynamoDB Table  : bookings      (PK: booking_id, GSI: email-index on email)
-    SNS Topic       : arn:aws:sns:ap-south-1:977099000730:Travelgo_topic
-
-AWS Credentials (choose one):
-    Option A — EC2 IAM Role (recommended, no config needed)
-    Option B — Environment variables:
-        export AWS_ACCESS_KEY_ID=YOUR_KEY
-        export AWS_SECRET_ACCESS_KEY=YOUR_SECRET
-        export AWS_REGION=ap-south-1
+    pip install flask werkzeug
 
 Run:
-    export FLASK_SECRET_KEY="your-long-random-secret"
     python app.py
+
+Open in browser:
+    → http://127.0.0.1:5000
+
+Demo login: demo@travelgo.in / demo123
 """
 
 import os
+import sqlite3
 import uuid
 import datetime
-from decimal import Decimal
 from functools import wraps
+from contextlib import contextmanager
 
 from flask import (Flask, render_template, request,
                    redirect, session, url_for)
-import boto3
-from boto3.dynamodb.conditions import Key
-from botocore.exceptions import ClientError
 from werkzeug.security import generate_password_hash, check_password_hash
 
 # ─────────────────────────────────────────────────────────────
@@ -46,19 +34,88 @@ from werkzeug.security import generate_password_hash, check_password_hash
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", "travelgo-dev-secret-change-in-prod")
 
-REGION        = os.environ.get("AWS_REGION", "ap-south-1")
-SNS_TOPIC_ARN = os.environ.get(
-    "SNS_TOPIC_ARN",
-    "arn:aws:sns:ap-south-1:977099000730:Travelgo_topic"
-)
+DB_PATH = os.path.join(os.path.dirname(__file__), "travelgo.db")
 
 # ─────────────────────────────────────────────────────────────
-# AWS CLIENTS
+# DATABASE SETUP
 # ─────────────────────────────────────────────────────────────
-dynamodb       = boto3.resource("dynamodb", region_name=REGION)
-sns            = boto3.client("sns",        region_name=REGION)
-users_table    = dynamodb.Table("Travel_user")
-bookings_table = dynamodb.Table("bookings")
+@contextmanager
+def get_db():
+    """Context manager for database connections."""
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def init_db():
+    """Initialize database with required tables (auto-runs on startup)."""
+    with get_db() as conn:
+        cursor = conn.cursor()
+        
+        # CREATE users TABLE
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                email           TEXT PRIMARY KEY,
+                name            TEXT NOT NULL,
+                password        TEXT NOT NULL,
+                created_at      TEXT NOT NULL,
+                logins          INTEGER DEFAULT 0
+            )
+        """)
+        
+        # CREATE bookings TABLE
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS bookings (
+                booking_id      TEXT PRIMARY KEY,
+                email           TEXT NOT NULL,
+                type            TEXT NOT NULL,
+                name            TEXT NOT NULL,
+                source          TEXT NOT NULL,
+                dest            TEXT NOT NULL,
+                dep             TEXT NOT NULL,
+                arr             TEXT NOT NULL,
+                duration        TEXT NOT NULL,
+                seats           TEXT NOT NULL,
+                seat_count      INTEGER NOT NULL,
+                price_per       REAL NOT NULL,
+                base            REAL NOT NULL,
+                gst             REAL NOT NULL,
+                convenience     REAL NOT NULL,
+                total           REAL NOT NULL,
+                pay_method      TEXT NOT NULL,
+                reference       TEXT NOT NULL,
+                pax_name        TEXT NOT NULL,
+                booked_at       TEXT NOT NULL,
+                date            TEXT NOT NULL,
+                status          TEXT DEFAULT 'confirmed',
+                FOREIGN KEY(email) REFERENCES users(email)
+            )
+        """)
+        
+        conn.commit()
+
+        # Insert demo user if not exists
+        cursor.execute("SELECT email FROM users WHERE email = ?", ("demo@travelgo.in",))
+        if not cursor.fetchone():
+            cursor.execute("""
+                INSERT INTO users (email, name, password, created_at, logins)
+                VALUES (?, ?, ?, ?, ?)
+            """, (
+                "demo@travelgo.in",
+                "Demo User",
+                generate_password_hash("demo123"),
+                datetime.datetime.now().isoformat(),
+                0
+            ))
+            conn.commit()
+            print("[Init] Demo user created: demo@travelgo.in / demo123")
+
+
+# Initialize DB on startup
+init_db()
 
 # ─────────────────────────────────────────────────────────────
 # STATIC TRAVEL CATALOGUE
@@ -116,40 +173,7 @@ def _stype(sid):
     return {"B": "bus", "T": "train", "F": "flight", "H": "hotel"}.get(sid[0], "bus")
 
 
-def _decimals_to_float(obj):
-    """Recursively convert Decimal → float so Jinja2 templates can render them."""
-    if isinstance(obj, list):
-        return [_decimals_to_float(i) for i in obj]
-    if isinstance(obj, dict):
-        return {k: _decimals_to_float(v) for k, v in obj.items()}
-    if isinstance(obj, Decimal):
-        return float(obj)
-    return obj
 
-
-def _send_sns(booking):
-    """Fire-and-forget SNS notification. Never crashes the booking flow."""
-    try:
-        sns.publish(
-            TopicArn=SNS_TOPIC_ARN,
-            Subject="TravelGo — Booking Confirmed ✈",
-            Message=(
-                f"Booking ID  : {booking['id']}\n"
-                f"Passenger   : {booking['pax_name']}\n"
-                f"Type        : {booking['type']}\n"
-                f"Service     : {booking['name']}\n"
-                f"Route       : {booking['source']} → {booking['dest']}\n"
-                f"Departure   : {booking['dep']}   Arrival : {booking['arr']}\n"
-                f"Seats       : {booking['seats']}\n"
-                f"Amount Paid : ₹{booking['total']}\n"
-                f"Payment     : {booking['pay_method']}\n"
-                f"Reference   : {booking['reference']}\n\n"
-                f"Thank you for choosing TravelGo!"
-            ),
-        )
-        print(f"[SNS] Notification sent for booking {booking['id']}")
-    except Exception as e:
-        print(f"[SNS] Notification skipped ({e})")
 
 
 @app.template_filter("inr")
@@ -186,21 +210,26 @@ def register():
         if len(pwd) < 6:
             return render_template("register.html", error="Password must be at least 6 characters.")
 
-        try:
-            existing = users_table.get_item(Key={"email": email}).get("Item")
-            if existing:
-                return render_template("register.html", error="Email already registered.")
+        with get_db() as conn:
+            cursor = conn.cursor()
+            try:
+                cursor.execute("SELECT email FROM users WHERE email = ?", (email,))
+                if cursor.fetchone():
+                    return render_template("register.html", error="Email already registered.")
 
-            users_table.put_item(Item={
-                "email":      email,
-                "name":       name,
-                "password":   generate_password_hash(pwd),
-                "created_at": datetime.datetime.now().isoformat(),
-                "logins":     0,
-            })
-        except ClientError as e:
-            return render_template("register.html",
-                                   error=f"AWS Error: {e.response['Error']['Message']}")
+                cursor.execute("""
+                    INSERT INTO users (email, name, password, created_at, logins)
+                    VALUES (?, ?, ?, ?, ?)
+                """, (
+                    email,
+                    name,
+                    generate_password_hash(pwd),
+                    datetime.datetime.now().isoformat(),
+                    0
+                ))
+                conn.commit()
+            except Exception as e:
+                return render_template("register.html", error=f"Database error: {str(e)}")
 
         session["user"] = email
         session["name"] = name
@@ -218,16 +247,18 @@ def login():
         email = request.form.get("email", "").strip().lower()
         pwd   = request.form.get("password", "")
 
-        try:
-            user = users_table.get_item(Key={"email": email}).get("Item")
-        except ClientError as e:
-            return render_template("login.html",
-                                   error=f"AWS Error: {e.response['Error']['Message']}")
+        with get_db() as conn:
+            cursor = conn.cursor()
+            try:
+                cursor.execute("SELECT * FROM users WHERE email = ?", (email,))
+                user = cursor.fetchone()
+            except Exception as e:
+                return render_template("login.html", error=f"Database error: {str(e)}")
 
         if not user:
             return render_template("login.html", error="Invalid email or password.")
 
-        stored = user.get("password", "")
+        stored = user["password"]
         # Support hashed (new) AND plain-text (legacy) passwords
         if stored.startswith("pbkdf2:") or stored.startswith("scrypt:"):
             valid = check_password_hash(stored, pwd)
@@ -235,29 +266,34 @@ def login():
             valid = (stored == pwd)
             if valid:
                 # Auto-upgrade plain-text to hashed
-                try:
-                    users_table.update_item(
-                        Key={"email": email},
-                        UpdateExpression="SET password = :h",
-                        ExpressionAttributeValues={":h": generate_password_hash(pwd)},
-                    )
-                except Exception:
-                    pass
+                with get_db() as conn:
+                    try:
+                        cursor = conn.cursor()
+                        cursor.execute(
+                            "UPDATE users SET password = ? WHERE email = ?",
+                            (generate_password_hash(pwd), email)
+                        )
+                        conn.commit()
+                    except Exception:
+                        pass
 
         if not valid:
             return render_template("login.html", error="Invalid email or password.")
 
-        try:
-            users_table.update_item(
-                Key={"email": email},
-                UpdateExpression="ADD logins :one",
-                ExpressionAttributeValues={":one": 1},
-            )
-        except Exception:
-            pass
+        # Update login count
+        with get_db() as conn:
+            try:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "UPDATE users SET logins = logins + 1 WHERE email = ?",
+                    (email,)
+                )
+                conn.commit()
+            except Exception:
+                pass
 
         session["user"] = email
-        session["name"] = user.get("name", "Traveler")
+        session["name"] = user["name"]
         return redirect(url_for("dashboard"))
 
     return render_template("login.html")
@@ -345,8 +381,7 @@ def payment():
         booking_id = gen_booking_id()
 
         booking = {
-            "id":          booking_id,
-            "booking_id":  booking_id,          # DynamoDB PK alias
+            "booking_id":  booking_id,
             "email":       session["user"],
             "type":        bf["stype"].capitalize(),
             "name":        bf["service_name"],
@@ -370,19 +405,44 @@ def payment():
             "status":      "confirmed",
         }
 
-        # Convert floats to Decimal for DynamoDB
-        dynamo_item = booking.copy()
-        for k in ("price_per", "base", "gst", "convenience", "total"):
-            dynamo_item[k] = Decimal(str(dynamo_item[k]))
-
-        try:
-            bookings_table.put_item(Item=dynamo_item)
-        except ClientError as e:
-            return render_template("payment.html", bf=bf,
-                                   error=f"Booking failed: {e.response['Error']['Message']}")
-
-        # SNS notification (non-blocking)
-        _send_sns(booking)
+        with get_db() as conn:
+            cursor = conn.cursor()
+            try:
+                cursor.execute("""
+                    INSERT INTO bookings (
+                        booking_id, email, type, name, source, dest,
+                        dep, arr, duration, seats, seat_count, price_per,
+                        base, gst, convenience, total, pay_method, reference,
+                        pax_name, booked_at, date, status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    booking["booking_id"],
+                    booking["email"],
+                    booking["type"],
+                    booking["name"],
+                    booking["source"],
+                    booking["dest"],
+                    booking["dep"],
+                    booking["arr"],
+                    booking["duration"],
+                    booking["seats"],
+                    booking["seat_count"],
+                    booking["price_per"],
+                    booking["base"],
+                    booking["gst"],
+                    booking["convenience"],
+                    booking["total"],
+                    booking["pay_method"],
+                    booking["reference"],
+                    booking["pax_name"],
+                    booking["booked_at"],
+                    booking["date"],
+                    booking["status"],
+                ))
+                conn.commit()
+            except Exception as e:
+                return render_template("payment.html", bf=bf,
+                                       error=f"Booking failed: {str(e)}")
 
         session["last_booking"] = booking
         session.pop("booking_flow", None)
@@ -406,43 +466,25 @@ def ticket():
 @app.route("/dashboard")
 @login_required
 def dashboard():
-    bookings = []
-    try:
-        # Efficient GSI query — requires 'email-index' GSI on bookings table
-        resp = bookings_table.query(
-            IndexName="email-index",
-            KeyConditionExpression=Key("email").eq(session["user"]),
-        )
-        bookings = resp.get("Items", [])
-    except ClientError as e:
-        code = e.response["Error"]["Code"]
-        if code in ("ValidationException", "ResourceNotFoundException"):
-            # GSI not set up yet — fall back to scan (dev/testing only)
-            print("[Dashboard] GSI not found, falling back to scan.")
-            try:
-                resp = bookings_table.scan(
-                    FilterExpression=Key("email").eq(session["user"])
-                )
-                bookings = resp.get("Items", [])
-            except Exception as ex:
-                print(f"[Dashboard] Scan failed: {ex}")
-        else:
+    with get_db() as conn:
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                "SELECT * FROM bookings WHERE email = ? AND status != 'cancelled' ORDER BY booked_at DESC",
+                (session["user"],)
+            )
+            rows = cursor.fetchall()
+            bookings = [dict(row) for row in rows]
+        except Exception as e:
             print(f"[Dashboard] Error: {e}")
+            bookings = []
 
-    # Filter cancelled + convert Decimal → float for templates
-    active = [
-        _decimals_to_float(dict(b))
-        for b in bookings
-        if b.get("status") != "cancelled"
-    ]
-    active.sort(key=lambda x: x.get("booked_at", ""), reverse=True)
-
-    total_spent = sum(b.get("total", 0) for b in active)
-    cities      = len({c for b in active for c in [b.get("source",""), b.get("dest","")]})
+    total_spent = sum(b.get("total", 0) for b in bookings)
+    cities      = len({c for b in bookings for c in [b.get("source",""), b.get("dest","")]})
 
     return render_template("dashboard.html",
         name=session.get("name", "Traveler"),
-        bookings=active,
+        bookings=bookings,
         total_spent=total_spent,
         cities=cities,
     )
@@ -451,16 +493,17 @@ def dashboard():
 @app.route("/cancel/<booking_id>", methods=["POST"])
 @login_required
 def cancel_booking(booking_id):
-    try:
-        bookings_table.update_item(
-            Key={"booking_id": booking_id},
-            UpdateExpression="SET #s = :c",
-            ExpressionAttributeNames={"#s": "status"},
-            ExpressionAttributeValues={":c": "cancelled", ":email": session["user"]},
-            ConditionExpression="email = :email",
-        )
-    except ClientError as e:
-        print(f"[Cancel] {e}")
+    with get_db() as conn:
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                "UPDATE bookings SET status = 'cancelled' WHERE booking_id = ? AND email = ?",
+                (booking_id, session["user"])
+            )
+            conn.commit()
+        except Exception as e:
+            print(f"[Cancel] {e}")
+    
     return redirect(url_for("dashboard") + "?cancelled=1")
 
 
@@ -469,12 +512,10 @@ def cancel_booking(booking_id):
 # ─────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     print("\n" + "=" * 60)
-    print("  TravelGo — Flask + AWS DynamoDB + SNS")
-    print(f"  Region     : {REGION}")
-    print(f"  Users DB   : Travel_user       (PK: email)")
-    print(f"  Bookings   : bookings          (PK: booking_id)")
-    print(f"                                  GSI: email-index")
-    print(f"  SNS Topic  : {SNS_TOPIC_ARN}")
-    print("  URL        : http://0.0.0.0:5000")
+    print("  TravelGo — Flask + SQLite")
+    print(f"  Database   : {DB_PATH}")
+    print(f"  Users      : SQLite table 'users'")
+    print(f"  Bookings   : SQLite table 'bookings'")
+    print(f"  URL        : http://127.0.0.1:5000")
     print("=" * 60 + "\n")
-    app.run(host="0.0.0.0", port=5000, debug=False)
+    app.run(host="127.0.0.1", port=5000, debug=False)
